@@ -27,7 +27,9 @@ import {
     StoredCredentialInitiator,
     StoredCredentialType,
     StoredCredentialSequence,
-    ApiError
+    ApiError,
+    GpApiAuthorizationRequestBuilder,
+    PaymentEntryMode
 } from 'globalpayments-api';
 
 // Load environment variables from .env file
@@ -60,6 +62,19 @@ config.country = process.env.GP_API_COUNTRY || 'IE';
 config.channel = Channel.CardNotPresent;
 config.environment = Environment.Test; // sandbox
 ServicesContainer.configureService(config);
+
+// The Node SDK only maps entryMethod to entry_mode when entryMethod is truthy, and
+// ManualEntryMethod.MOTO is 0, so without this a MOTO card goes to GP-API as ECOM
+// and is not treated as MOTO at all. Map it here, everything else is left to the SDK.
+const sdkGetEntryMode = GpApiAuthorizationRequestBuilder.prototype.getEntryMode;
+GpApiAuthorizationRequestBuilder.prototype.getEntryMode = function (builder, channel) {
+    const method = builder.paymentMethod;
+    if (channel === Channel.CardNotPresent && method instanceof CreditCardData &&
+        method.readerPresent === false && method.entryMethod === ManualEntryMethod.MOTO) {
+        return PaymentEntryMode.MOTO;
+    }
+    return sdkGetEntryMode.call(this, builder, channel);
+};
 
 // GP-API access-token endpoint (used to mint the short-lived token the hosted fields need).
 const ACCESS_TOKEN_URL = 'https://apis.sandbox.globalpay.com/ucp/accesstoken';
@@ -139,6 +154,10 @@ app.post('/process-payment', async (req, res) => {
                 error: 'Missing required field(s): payment_reference, amount'
             });
         }
+        const chargeAmount = Number(amount);
+        if (!Number.isFinite(chargeAmount) || chargeAmount <= 0) {
+            return res.status(400).json({ success: false, error: 'Amount must be a positive number' });
+        }
 
         // The hosted fields already captured and tokenised the card; charge the token with
         // entry_mode = MOTO — the whole point of this sample (flags it as MOTO / SCA-exempt).
@@ -149,7 +168,7 @@ app.post('/process-payment', async (req, res) => {
         // Build the charge; MOTO is CNP so a client transaction id ties it back to our order.
         const orderId = randomUUID();
         let builder = card
-            .charge(Number(amount))
+            .charge(chargeAmount)
             .withCurrency(currency || 'EUR')
             .withClientTransactionId(orderId);
 
